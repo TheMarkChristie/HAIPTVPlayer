@@ -246,6 +246,7 @@
       this._session = null;        // {token, url, kind, entry_id, key}
       this._player = null;         // hls.js or mpegts.js instance
       this._attempts = 0;
+      this._turn = 0;              // moved on by every stop: a start from before it goes no further
       this._built = false;
       this._manage = { entry: null, open: new Set(), query: "", groups: null, channels: {}, search: null, guideFor: null, renameFor: null };
       this._guideData = {};
@@ -272,6 +273,7 @@
 
     disconnectedCallback() {
       this._stopPlayer(true);
+      this._veil("idle");          // a card put back must not sit on "Starting" for a start that was dropped
       clearInterval(this._tick);
       clearInterval(this._reload);
       if (this._unsub) { this._unsub.then((u) => u && u()).catch(() => {}); this._unsub = null; }
@@ -598,29 +600,31 @@
 
     async _open(c) {
       this._stopPlayer(true);
+      const turn = this._turn;
       this._lastError = "";
       this._veil("spin", this._t("starting"));
       let s;
       try {
         s = await this._hass.callWS({ type: "iptv_player/stream", entry_id: c.entry_id, key: c.key });
       } catch (e) {
-        this._veil("error", e && e.code === "busy" ? this._t("busy") : ((e && e.message) || ""));
+        if (turn === this._turn) this._veil("error", e && e.code === "busy" ? this._t("busy") : ((e && e.message) || ""));
         return;
       }
-      if (this._current !== c.uid) { this._release(s.token); return; }
+      if (turn !== this._turn) { this._release(s.token); return; }   // another start since, or the card has left the page
       this._session = { ...s, entry_id: c.entry_id, key: c.key, uid: c.uid };
       try {
-        await this._attach(s);
+        await this._attach(s, turn);
       } catch (e) {
-        this._veil("error", String((e && e.message) || e));
+        if (turn === this._turn) this._veil("error", String((e && e.message) || e));
       }
     }
 
-    async _attach(s) {
+    async _attach(s, turn) {
       const v = this._video;
       const nativeHls = !!v.canPlayType("application/vnd.apple.mpegurl");
       if (s.kind === "hls") {
         const Hls = await loadLib("hls").catch(() => null);
+        if (turn !== this._turn) return;
         if (Hls && Hls.isSupported()) {
           const hls = new Hls({ backBufferLength: 30, maxBufferLength: 24, liveDurationInfinity: true, enableWorker: true, manifestLoadingMaxRetry: 2, levelLoadingMaxRetry: 3, fragLoadingMaxRetry: 3 });
           this._player = { kind: "hls", obj: hls };
@@ -640,6 +644,7 @@
         }
       } else {
         const mpegts = await loadLib("mpegts").catch(() => null);
+        if (turn !== this._turn) return;
         if (mpegts && mpegts.isSupported() && mpegts.getFeatureList().mseLivePlayback) {
           const p = mpegts.createPlayer({ type: "mpegts", isLive: true, url: s.url }, { enableWorker: false, liveBufferLatencyChasing: true, lazyLoad: false });
           this._player = { kind: "mpegts", obj: p };
@@ -696,6 +701,8 @@
     }
 
     _stopPlayer(release) {
+      this._turn += 1;
+      clearTimeout(this._retryTimer);
       this._destroyLib();
       const v = this._video;
       if (v) { try { v.pause(); v.removeAttribute("src"); v.load(); } catch (e) { /* nothing loaded */ } }

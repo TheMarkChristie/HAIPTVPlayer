@@ -33,7 +33,8 @@ from .hls import extension, is_playlist, rewrite, trim_live
 from .net import TooBig, read_capped
 
 _LOGGER = logging.getLogger(__name__)
-URLS_MAX = 3000
+URLS_MAX = 3000            # segment, key and init section addresses per session; the oldest go as a live window moves on
+LISTS_MAX = 500            # playlist addresses, kept apart: they come once, from the master, and segments must not push them out
 BUSY_SECONDS = 20          # a session asked for in the last 20 s is being watched and is never pushed off
 MEDIA_TYPES = ("video/", "audio/", "application/octet-stream", "binary/octet-stream", "application/vnd.apple.mpegurl",
                "application/x-mpegurl", "application/mp4")
@@ -54,8 +55,9 @@ class Session:
     start_url: str
     headers: dict[str, str]
     current: str | None = None                  # the main playlist's address after redirects
-    urls: OrderedDict[str, tuple[str, bool]] = field(default_factory=OrderedDict)
-    keys: dict[str, str] = field(default_factory=dict)      # upstream address -> its key in urls
+    urls: OrderedDict[str, str] = field(default_factory=OrderedDict)     # key -> segment, key or init section address
+    lists: OrderedDict[str, str] = field(default_factory=OrderedDict)    # key -> playlist address
+    keys: dict[tuple[str, bool], str] = field(default_factory=dict)      # (upstream address, is a playlist) -> its key
     created: float = field(default_factory=time.monotonic)
     last_seen: float = field(default_factory=time.monotonic)
     viewers: int = 0
@@ -68,16 +70,17 @@ class Session:
         """The relay's own address for an upstream address, as a path from the root: a player resolves an address
         against the playlist it is in, and variant playlists live one folder down (p/), so a relative "s/..." in
         one pointed at p/s/... and NRK's keys answered 404 (19 Oct 2026)."""
-        key = self.keys.get(url)
-        if key is not None and key in self.urls:
-            self.urls.move_to_end(key)
+        store, cap = (self.lists, LISTS_MAX) if is_list else (self.urls, URLS_MAX)
+        key = self.keys.get((url, is_list))
+        if key is not None:
+            store.move_to_end(key)
         else:
             key = secrets.token_hex(6)
-            self.urls[key] = (url, is_list)
-            self.keys[url] = key
-            while len(self.urls) > URLS_MAX:
-                _, (old, _) = self.urls.popitem(last=False)
-                self.keys.pop(old, None)
+            store[key] = url
+            self.keys[(url, is_list)] = key
+            while len(store) > cap:
+                _, old = store.popitem(last=False)
+                self.keys.pop((old, is_list), None)
         return f"{RELAY_URL}/{self.token}/" + (f"p/{key}.m3u8" if is_list else f"s/{key}{extension(url)}")
 
 
@@ -217,9 +220,10 @@ class RelayPlaylistView(_RelayView):
 
     async def get(self, request: web.Request, token: str, key: str) -> web.Response:
         s = self.relay.get(token)
-        if s is None or key not in s.urls:
+        if s is None or key not in s.lists:
             return self._gone()
-        status, final, text = await self._fetch_playlist(s, s.urls[key][0])
+        s.lists.move_to_end(key)          # being watched: the last to go if a provider keeps making new playlist addresses
+        status, final, text = await self._fetch_playlist(s, s.lists[key])
         if not text:
             return self._refused(status if status >= 400 else 502)
         return self._playlist_response(s, final, text)
@@ -265,7 +269,7 @@ class RelaySegmentView(_RelayView):
         key = name.split(".", 1)[0]
         if s is None or key not in s.urls:
             return self._gone()
-        return await _pipe(self.hass, request, s, s.urls[key][0], "private, max-age=60")
+        return await _pipe(self.hass, request, s, s.urls[key], "private, max-age=60")
 
 
 class RelayLiveView(_RelayView):
