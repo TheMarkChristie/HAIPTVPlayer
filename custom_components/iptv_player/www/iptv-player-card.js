@@ -244,6 +244,7 @@
       this._favs = new Set(store.get(FAV_KEY, []));
       this._current = null;        // uid of the channel on screen
       this._session = null;        // {token, url, kind, entry_id, key}
+      this._playerId = Math.random().toString(36).slice(2) + Date.now().toString(36);   // this card, to the relay
       this._player = null;         // hls.js or mpegts.js instance
       this._attempts = 0;
       this._turn = 0;              // moved on by every stop: a start from before it goes no further
@@ -605,7 +606,8 @@
       this._veil("spin", this._t("starting"));
       let s;
       try {
-        s = await this._hass.callWS({ type: "iptv_player/stream", entry_id: c.entry_id, key: c.key });
+        // player and turn: the relay lets go of what this card asked for before, even if that answer is still on its way
+        s = await this._hass.callWS({ type: "iptv_player/stream", entry_id: c.entry_id, key: c.key, player: this._playerId, turn: turn });
       } catch (e) {
         if (turn === this._turn) this._veil("error", e && e.code === "busy" ? this._t("busy") : ((e && e.message) || ""));
         return;
@@ -712,7 +714,7 @@
 
     _release(token) {
       if (!token || !this._hass) return;
-      this._hass.callWS({ type: "iptv_player/release", token }).catch(() => {});
+      this._hass.callWS({ type: "iptv_player/release", token, player: this._playerId }).catch(() => {});
     }
 
     _step(delta) {

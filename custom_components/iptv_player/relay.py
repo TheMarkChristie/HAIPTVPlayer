@@ -35,6 +35,7 @@ from .net import TooBig, read_capped
 _LOGGER = logging.getLogger(__name__)
 URLS_MAX = 3000            # segment, key and init section addresses per session; the oldest go as a live window moves on
 LISTS_MAX = 500            # playlist addresses, kept apart: they come once, from the master, and segments must not push them out
+PLAYERS_MAX = 200          # cards remembered
 BUSY_SECONDS = 20          # a session asked for in the last 20 s is being watched and is never pushed off
 MEDIA_TYPES = ("video/", "audio/", "application/octet-stream", "binary/octet-stream", "application/vnd.apple.mpegurl",
                "application/x-mpegurl", "application/mp4")
@@ -61,6 +62,15 @@ class Session:
     created: float = field(default_factory=time.monotonic)
     last_seen: float = field(default_factory=time.monotonic)
     viewers: int = 0
+    max_streams: int | None = None
+    pipes: int = 0                              # screens reading the continuous stream now: one provider connection each
+
+    @property
+    def connections(self) -> int:
+        """How many of the login's connections this session takes. A playlist is shared by everyone; a continuous
+        stream is fetched once for each screen. A lone screen that reconnects while its old request is still being
+        wound up counts once."""
+        return max(1, min(self.pipes, self.viewers))
 
     @property
     def path(self) -> str:
@@ -88,6 +98,7 @@ class Relay:
     def __init__(self, hass: HomeAssistant) -> None:
         self.hass = hass
         self.sessions: dict[str, Session] = {}
+        self.players: dict[str, tuple[int, str | None]] = {}     # card -> (its latest request, the session it holds)
 
     def _expire(self) -> None:
         now = time.monotonic()
@@ -112,7 +123,7 @@ class Relay:
                 s.last_seen = time.monotonic()
                 return s
         same = [s for s in self.sessions.values() if s.entry_id == entry_id]
-        if max_streams and len(same) >= max_streams:
+        if max_streams and sum(s.connections for s in same) >= max_streams:
             now = time.monotonic()
             idle = sorted((s for s in same if s.viewers <= 0 or now - s.last_seen > BUSY_SECONDS), key=lambda s: s.last_seen)
             if not idle:
@@ -121,9 +132,43 @@ class Relay:
         if len(self.sessions) >= SESSIONS_MAX:
             oldest = min(self.sessions.values(), key=lambda s: s.last_seen)
             self.sessions.pop(oldest.token, None)
-        s = Session(secrets.token_urlsafe(18), entry_id, channel_key, kind, start_url, headers, viewers=1)
+        s = Session(secrets.token_urlsafe(18), entry_id, channel_key, kind, start_url, headers, viewers=1,
+                    max_streams=max_streams)
         self.sessions[s.token] = s
         return s
+
+    def room_for_another_reader(self, s: Session) -> bool:
+        """Whether one more screen may read this continuous stream: it needs a provider connection of its own."""
+        if not s.max_streams or s.pipes < 1 or s.viewers < 2:
+            return True
+        used = sum(x.connections for x in self.sessions.values() if x.entry_id == s.entry_id)
+        return used < s.max_streams
+
+    def hand_over(self, player: str, turn: int) -> bool:
+        """Before a card's next channel is opened: let go of what the same card opened before, even if that answer has
+        not reached it yet (Q4-5: quick presses filled every connection with channels nobody was watching). False when
+        the card has already asked for a later one, so this one is not opened at all."""
+        latest, token = self.players.get(player, (0, None))
+        if turn < latest:
+            return False
+        if token:
+            self.release(token)
+        self.players[player] = (turn, None)
+        return True
+
+    def holds(self, player: str, token: str) -> None:
+        self.players[player] = (self.players.get(player, (0, None))[0], token)
+        while len(self.players) > PLAYERS_MAX:
+            self.players.pop(next(iter(self.players)))
+
+    def release_for(self, player: str, token: str) -> None:
+        """A card letting go of a channel. Ignored when the relay has already let go of it for that card: releasing it
+        twice would take away another screen watching the same channel."""
+        turn, held = self.players.get(player, (0, None))
+        if held != token:
+            return
+        self.players[player] = (turn, None)
+        self.release(token)
 
     def release(self, token: str) -> None:
         """A viewer left (the card changed channel or closed). The last one out ends the session now, so its
@@ -141,15 +186,18 @@ class Relay:
                  "idle": round(time.monotonic() - s.last_seen)} for s in self.sessions.values()
                 if entry_id is None or s.entry_id == entry_id]
 
-    async def probe_kind(self, url: str, headers: dict[str, str]) -> str:
-        """For a playlist address that does not say: read the first bytes once."""
+    async def probe_kind(self, url: str, headers: dict[str, str]) -> str | None:
+        """For a playlist address that does not say: read the first bytes. None when the source did not give a good
+        answer: an error page or a timeout says nothing about the channel (Q4-4: it was remembered as its kind)."""
         session = async_get_clientsession(self.hass)
         try:
             async with session.get(url, headers=headers, timeout=aiohttp.ClientTimeout(total=20)) as resp:
+                if not 200 <= resp.status < 300:
+                    return None
                 head = await resp.content.read(512)
                 ctype = resp.headers.get("Content-Type", "").lower()
         except (aiohttp.ClientError, TimeoutError):
-            return PLAY_HLS
+            return None
         return PLAY_HLS if is_playlist(head) or "mpegurl" in ctype else PLAY_RAW
 
 
@@ -179,7 +227,8 @@ class _RelayView(HomeAssistantView):
         try:
             async with session.get(url, headers=s.headers, timeout=aiohttp.ClientTimeout(total=20)) as resp:
                 body = await read_capped(resp, PLAYLIST_MAX_BYTES)
-                return resp.status, str(resp.url), body.decode("utf-8", "replace") if is_playlist(body) else ""
+                # utf-8-sig: a byte-order mark kept in the text made "#EXTM3U" read as a segment address (Q4-6)
+                return resp.status, str(resp.url), body.decode("utf-8-sig", "replace") if is_playlist(body) else ""
         except (aiohttp.ClientError, TimeoutError, TooBig) as err:
             _LOGGER.debug("Playlist for %s not read: %s", s.channel_key, type(err).__name__)
             return 504, url, ""
@@ -280,7 +329,14 @@ class RelayLiveView(_RelayView):
         s = self.relay.get(token)
         if s is None:
             return self._gone()
-        return await _pipe(self.hass, request, s, s.start_url, "no-store")
+        if not self.relay.room_for_another_reader(s):
+            return web.Response(status=503, text="every connection this login allows is in use; stop watching on another screen",
+                                headers=_headers())
+        s.pipes += 1
+        try:
+            return await _pipe(self.hass, request, s, s.start_url, "no-store")
+        finally:
+            s.pipes -= 1
 
 
 def relay_views(hass: HomeAssistant, relay: Relay) -> list[HomeAssistantView]:

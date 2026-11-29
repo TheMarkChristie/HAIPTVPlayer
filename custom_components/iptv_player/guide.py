@@ -26,6 +26,7 @@ from .const import (
     DOMAIN, GUIDE_DESC_CHARS, GUIDE_MAX_AGE_HOURS, GUIDE_MAX_DOWNLOAD_MB, GUIDE_MAX_HEADER_URLS, GUIDE_PAST_HOURS,
     KIND_XTREAM,
 )
+from .files import remove_cache_files
 from .model import GuideSource, Programme, match_guides, shown_channels
 from .xmltv import read_channels, read_programmes
 
@@ -149,6 +150,11 @@ class GuideManager:
                 if download or (download is None and stale):
                     await self._download(s)
             self.status = sources
+            c = self.coordinator
+            # only once every source is known: without the playlist's header or the provider, a wanted file would look old
+            if c.catalog is not None and (c.kind != KIND_XTREAM or c.client is not None):
+                keep = {s.path for s in sources}
+                await self.hass.async_add_executor_job(remove_cache_files, self.folder, c.entry.entry_id, keep)
             await self._rebuild(sources)
 
     async def _download(self, s: SourceStatus) -> None:

@@ -23,7 +23,7 @@ from homeassistant.core import Event, HomeAssistant, callback
 from homeassistant.helpers import device_registry as dr, entity_registry as er
 
 from .const import (
-    CONF_PLAYERS, DOMAIN, EVENT_UPDATED, KIND_XTREAM, SIGNED_URL_HOURS, WS_CATALOG, WS_CHANNELS, WS_GUIDE, WS_RELEASE,
+    CONF_PLAYERS, DOMAIN, EVENT_UPDATED, KIND_XTREAM, PLAY_HLS, SIGNED_URL_HOURS, WS_CATALOG, WS_CHANNELS, WS_GUIDE, WS_RELEASE,
     WS_SELECT, WS_STREAM, WS_SUBSCRIBE,
 )
 from .layout import async_get_layout, sort_groups
@@ -173,7 +173,10 @@ async def ws_guide(hass: HomeAssistant, connection: websocket_api.ActiveConnecti
     connection.send_result(msg["id"], {"programmes": out, "start": start, "end": end})
 
 
-@websocket_api.websocket_command({vol.Required("type"): WS_STREAM, vol.Required("entry_id"): str, vol.Required("key"): str})
+@websocket_api.websocket_command({
+    vol.Required("type"): WS_STREAM, vol.Required("entry_id"): str, vol.Required("key"): str,
+    vol.Optional("player"): vol.All(str, vol.Length(max=64)), vol.Optional("turn"): int,
+})
 @websocket_api.async_response
 async def ws_stream(hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict[str, Any]) -> None:
     loaded = _loaded(hass, msg["entry_id"])
@@ -185,30 +188,48 @@ async def ws_stream(hass: HomeAssistant, connection: websocket_api.ActiveConnect
     if not is_shown(channel, c.selection) and not (connection.user and connection.user.is_admin):
         connection.send_error(msg["id"], "not_found", "No such channel")
         return
-    session = await open_session(hass, c, channel)
+    session = await open_session(hass, c, channel, msg.get("player"), msg.get("turn", 0))
+    if session is None:
+        connection.send_error(msg["id"], "superseded", "Another channel has been asked for since")
+        return
     if isinstance(session, str):
         connection.send_error(msg["id"], "busy", session)
         return
     connection.send_result(msg["id"], {"token": session.token, "url": session.path, "kind": session.kind})
 
 
-async def open_session(hass: HomeAssistant, c: Any, channel: Any) -> Any:
-    """A relay session for one channel, or the reason there is none (a string)."""
+async def open_session(hass: HomeAssistant, c: Any, channel: Any, player: str | None = None, turn: int = 0) -> Any:
+    """A relay session for one channel, or the reason there is none (a string). None when the card that asked has
+    asked for another channel since."""
     relay = hass.data[DOMAIN]["relay"]
     url, headers, kind = c.upstream(channel)
     if kind is None:
         kind = await relay.probe_kind(url, headers)
-        c.play_kinds[channel.key] = kind
+        if kind is None:
+            kind = PLAY_HLS                      # this once: nothing is remembered from a source that did not answer well
+        else:
+            c.play_kinds[channel.key] = kind
+    # from here to the end nothing waits, so no other request comes between letting go and opening
+    if player and not relay.hand_over(player, turn):
+        return None
     try:
-        return relay.open(c.entry.entry_id, channel.key, kind, url, headers, c.max_streams)
+        session = relay.open(c.entry.entry_id, channel.key, kind, url, headers, c.max_streams)
     except RelayFull as err:
         return str(err)
+    if player:
+        relay.holds(player, session.token)
+    return session
 
 
-@websocket_api.websocket_command({vol.Required("type"): WS_RELEASE, vol.Required("token"): str})
+@websocket_api.websocket_command({vol.Required("type"): WS_RELEASE, vol.Required("token"): str,
+                                  vol.Optional("player"): vol.All(str, vol.Length(max=64))})
 @callback
 def ws_release(hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict[str, Any]) -> None:
-    hass.data[DOMAIN]["relay"].release(msg["token"])
+    relay = hass.data[DOMAIN]["relay"]
+    if msg.get("player"):
+        relay.release_for(msg["player"], msg["token"])
+    else:
+        relay.release(msg["token"])
     connection.send_result(msg["id"])
 
 

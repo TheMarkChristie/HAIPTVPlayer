@@ -82,7 +82,9 @@ Per source: **Channels shown** and **Guide updated**; for a provider login also 
 ## Good to know
 
 - A provider login allows a set number of streams at once (often one or two). Everyone watching the same channel in
-  Home Assistant shares one; a second channel is refused rather than pushing another screen off.
+  Home Assistant shares one when the channel is HLS. A channel that is one continuous stream (MPEG-TS, some radio) takes
+  one for each screen watching it. When none is free, the next screen or channel is refused rather than pushing another
+  screen off.
 - Home Assistant only relays the stream; it never re-encodes it.
 - Films, series and catch-up are not part of this integration.
 - Channels marked geo-blocked in a free list only play from that country.
